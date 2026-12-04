@@ -73,6 +73,7 @@ async def _solve(sitekey: str, siteurl: str, timeout: int) -> str:
         browser_executable_path=_find_chrome(),
         headless=False,
         user_data_dir=_get_profile_dir(),
+        sandbox=False,  # allow Chrome to launch under root; harmless for non-root
     )
 
     try:
