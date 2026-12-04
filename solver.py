@@ -3,7 +3,11 @@ import json
 import os
 import platform
 import random
+import shutil
+import socket
 import subprocess
+import tempfile
+import threading
 import time
 from typing import Optional
 """
@@ -11,6 +15,20 @@ MADE BY ISMOILOFF. GOOD LUCK HAVE FUN, THIS IS JUST PROJECT, USE IT ON UR OWN RI
 
 """
 import nodriver as uc
+
+
+# Browser startup is serialized across worker threads. Two Chrome instances
+# launched at the same instant would race for the same DevTools debug port and
+# one would fail with "Failed to connect to browser". The lock is held only for
+# the few seconds of startup; solving still runs concurrently afterwards.
+_launch_lock = threading.Lock()
+
+
+def _free_port() -> int:
+    """Pick a currently-free TCP port on localhost."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def _find_chrome() -> str:
@@ -42,14 +60,20 @@ def _find_chrome() -> str:
     )
 
 
-def _get_profile_dir() -> str:
-    """Return a persistent Chrome profile directory for the current OS."""
-    if os.environ.get("TS_PROFILE_DIR"):
-        return os.environ["TS_PROFILE_DIR"]
-    if platform.system() == "Windows":
+def _new_profile_dir() -> str:
+    """Create and return a fresh, unique Chrome profile directory.
+
+    Each solve gets its own profile. A single shared profile breaks under
+    concurrent workers (and whenever a Chrome instance leaks and keeps the
+    profile's Singleton lock), which surfaces as "Failed to connect to
+    browser". TS_PROFILE_DIR, if set, is used as the parent directory.
+    """
+    base = os.environ.get("TS_PROFILE_DIR")
+    if platform.system() == "Windows" and not base:
         base = os.environ.get("TEMP") or os.environ.get("TMP") or r"C:\Temp"
-        return os.path.join(base, "ts_profile")
-    return "/tmp/ts_profile"
+    if base:
+        os.makedirs(base, exist_ok=True)
+    return tempfile.mkdtemp(prefix="ts_profile_", dir=base or None)
 
 
 def _start_xvfb_if_needed() -> Optional[subprocess.Popen]:
@@ -69,12 +93,20 @@ def _start_xvfb_if_needed() -> Optional[subprocess.Popen]:
 
 
 async def _solve(sitekey: str, siteurl: str, timeout: int) -> str:
-    browser = await uc.start(
-        browser_executable_path=_find_chrome(),
-        headless=False,
-        user_data_dir=_get_profile_dir(),
-        sandbox=False,  # allow Chrome to launch under root; harmless for non-root
-    )
+    profile_dir = _new_profile_dir()
+    # Serialize startup and hand each Chrome its own debug port so concurrent
+    # launches don't race for the same port.
+    _launch_lock.acquire()
+    try:
+        browser = await uc.start(
+            browser_executable_path=_find_chrome(),
+            headless=False,
+            user_data_dir=profile_dir,
+            port=_free_port(),
+            sandbox=False,  # allow Chrome to launch under root; harmless for non-root
+        )
+    finally:
+        _launch_lock.release()
 
     try:
         page = await browser.get(siteurl)
@@ -185,7 +217,11 @@ async def _solve(sitekey: str, siteurl: str, timeout: int) -> str:
             await asyncio.sleep(0.3)
 
     finally:
-        browser.stop()
+        try:
+            browser.stop()
+        except Exception:
+            pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
 
     if not token:
         raise TimeoutError(f"Turnstile token not obtained within {timeout}s")
